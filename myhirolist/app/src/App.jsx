@@ -49,7 +49,11 @@ import {
 } from "./lib/planner.js";
 import {
   DOG_TREATMENT_CATEGORIES,
+  dogTreatmentStock,
+  dogTreatmentStocks,
   dueDogTreatments,
+  matchingTreatmentSchedules,
+  migrateDogTreatmentStock,
   nextTreatmentDue,
   recordDogTreatment,
   treatmentDateKey,
@@ -249,13 +253,17 @@ const DEFAULT_DATA = {
   dogTreatments: {
     schedules: [],
     history: [],
+    stockByTreatment: {},
   },
   dogShoppingList: [],
   batchCooking: [],
 };
 
 function normalizeHousehold(value) {
-  const merged = retirePlannedBatches(rolloverWeeks(mergeWithDefaults(DEFAULT_DATA, value)));
+  const merged = migrateDogTreatmentStock(
+    retirePlannedBatches(rolloverWeeks(mergeWithDefaults(DEFAULT_DATA, value))),
+    uid
+  );
   return applyCatalogue({ ...merged, dogFood: migrateDogFood(merged.dogFood), shopping: dedupeShoppingItems(merged.shopping), inventory: withInventoryStaples(merged.inventory) });
 }
 
@@ -3007,6 +3015,7 @@ function DogTreatmentsTab({ dogFood, treatments, onDogFoodChange, onScheduleChan
   const dogs = dogFood?.dogs || [];
   const schedules = treatments?.schedules || [];
   const history = treatments?.history || [];
+  const stocks = dogTreatmentStocks(treatments);
   const today = treatmentDateKey();
   const [openKey, setOpenKey] = useState(null);
   const [recordDates, setRecordDates] = useState({});
@@ -3127,18 +3136,14 @@ function DogTreatmentsTab({ dogFood, treatments, onDogFoodChange, onScheduleChan
             const open = openKey === rowKey;
             const recordDate = schedule.id ? recordDates[schedule.id] || today : today;
             const canRecord = Boolean(schedule.id && schedule.product.trim() && Number(schedule.frequencyValue) > 0);
-            const sharedDoseCount = schedule.product.trim()
-              ? schedules.filter(
-                  (other) =>
-                    other.category === category &&
-                    other.product?.trim().replace(/\s+/g, " ").toLowerCase() ===
-                      schedule.product.trim().replace(/\s+/g, " ").toLowerCase()
-                ).length
-              : 1;
+            const matchingSchedules = matchingTreatmentSchedules(schedules, schedule);
+            const sharedDoseCount = matchingSchedules.length;
+            const sharedStock = matchingSchedules.filter((other) => other.trackStock !== false).length > 1;
+            const { stockOnHand, reorderAt } = dogTreatmentStock(stocks, schedule);
             const stockSummary =
               schedule.trackStock === false
                 ? "Stock not tracked"
-                : `${Number(schedule.stockOnHand || 0)} dose${Number(schedule.stockOnHand || 0) === 1 ? "" : "s"} left`;
+                : `${stockOnHand} ${sharedStock ? "shared " : ""}dose${stockOnHand === 1 ? "" : "s"} left`;
 
             return (
               <div
@@ -3199,10 +3204,17 @@ function DogTreatmentsTab({ dogFood, treatments, onDogFoodChange, onScheduleChan
                   <div style={{ borderTop: `1px solid ${C.line}`, padding: "12px 14px 14px" }}>
                     <Field label="Product used">
                       <input
+                        key={schedule.product}
                         style={{ ...styles.input, width: "100%" }}
-                        value={schedule.product}
+                        defaultValue={schedule.product}
                         placeholder="Product name"
-                        onChange={(e) => onScheduleChange(dog.id, category, { product: e.target.value })}
+                        onBlur={(event) => {
+                          const product = event.currentTarget.value.trim();
+                          if (product !== schedule.product) onScheduleChange(dog.id, category, { product });
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
                       />
                     </Field>
 
@@ -3254,17 +3266,17 @@ function DogTreatmentsTab({ dogFood, treatments, onDogFoodChange, onScheduleChan
 
                     {schedule.trackStock !== false && (
                       <div style={{ display: "flex", gap: 20, flexWrap: "wrap", marginTop: 12 }}>
-                        <Field label="Doses left">
+                        <Field label={sharedStock ? "Shared doses left" : "Doses left"}>
                           <NumberStepper
-                            value={Number(schedule.stockOnHand || 0)}
+                            value={stockOnHand}
                             onChange={(value) =>
                               onScheduleChange(dog.id, category, { stockOnHand: Math.max(0, value) })
                             }
                           />
                         </Field>
-                        <Field label="Reorder at">
+                        <Field label={sharedStock ? "Shared reorder point" : "Reorder at"}>
                           <NumberStepper
-                            value={Number(schedule.reorderAt || 0)}
+                            value={reorderAt}
                             onChange={(value) =>
                               onScheduleChange(dog.id, category, { reorderAt: Math.max(0, value) })
                             }

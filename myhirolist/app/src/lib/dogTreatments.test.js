@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   addTreatmentInterval,
+  dogTreatmentStock,
+  dogTreatmentStocks,
   dueDogTreatments,
+  migrateDogTreatmentStock,
   nextTreatmentDue,
   recordDogTreatment,
   updateDogTreatmentSchedule,
@@ -10,6 +13,8 @@ import {
 
 let counter = 0;
 const id = () => `id-${++counter}`;
+const stockFor = (data, index) =>
+  dogTreatmentStock(dogTreatmentStocks(data.dogTreatments), data.dogTreatments.schedules[index]);
 
 test("custom treatment intervals calculate the next due date", () => {
   assert.equal(addTreatmentInterval("2026-01-31", 1, "months"), "2026-02-28");
@@ -44,7 +49,7 @@ test("recording from Today updates schedule, history, stock and shopping", () =>
 
   assert.equal(data.dogTreatments.schedules[0].lastGiven, "2026-08-26");
   assert.equal(nextTreatmentDue(data.dogTreatments.schedules[0]), "2027-08-26");
-  assert.equal(data.dogTreatments.schedules[0].stockOnHand, 1);
+  assert.equal(stockFor(data, 0).stockOnHand, 1);
   assert.deepEqual(data.dogTreatments.history[0], {
     id: data.dogTreatments.history[0].id,
     scheduleId: schedule.id,
@@ -59,7 +64,7 @@ test("recording from Today updates schedule, history, stock and shopping", () =>
   assert.equal(data.dogShoppingList[0].reason, "Heartworm · low stock");
 });
 
-test("recording a shared product records a dose for both dogs", () => {
+test("recording a shared product deducts both dogs' doses from the same balance", () => {
   let data = {
     dogTreatments: { schedules: [], history: [] },
     dogShoppingList: [],
@@ -75,16 +80,45 @@ test("recording a shared product records a dose for both dogs", () => {
     data,
     "dog-2",
     "Flea & tick",
-    { product: "bravecto", frequencyValue: 3, frequencyUnit: "months", stockOnHand: 3, reorderAt: 0 },
+    { product: "bravecto", frequencyValue: 3, frequencyUnit: "months" },
     id
   );
+  assert.equal(stockFor(data, 1).stockOnHand, 2);
+  data = updateDogTreatmentSchedule(data, "dog-2", "Flea & tick", { stockOnHand: 5 }, id);
+  assert.equal(stockFor(data, 0).stockOnHand, 5);
 
   const firstSchedule = data.dogTreatments.schedules[0];
   data = recordDogTreatment(data, firstSchedule.id, "2026-08-26", id);
 
   assert.deepEqual(data.dogTreatments.schedules.map((schedule) => schedule.lastGiven), ["2026-08-26", "2026-08-26"]);
-  assert.deepEqual(data.dogTreatments.schedules.map((schedule) => schedule.stockOnHand), [1, 2]);
+  assert.equal(stockFor(data, 0).stockOnHand, 3);
+  assert.equal(stockFor(data, 1).stockOnHand, 3);
   assert.deepEqual(data.dogTreatments.history.map((entry) => entry.dogId), ["dog-1", "dog-2"]);
+  assert.equal(recordDogTreatment(data, data.dogTreatments.schedules[1].id, "2026-08-26", id), data);
+});
+
+test("existing individual stock counts carry over once and stay with their medication", () => {
+  let data = {
+    dogTreatments: {
+      schedules: [
+        { id: "flea-1", dogId: "dog-1", category: "Flea & tick", product: "Bravecto", stockOnHand: 1, reorderAt: 1 },
+        { id: "flea-2", dogId: "dog-2", category: "Flea & tick", product: " Bravecto  ", stockOnHand: 3, reorderAt: 1 },
+      ],
+      history: [],
+    },
+    dogShoppingList: [{ id: "old-low-stock", name: "Bravecto", source: "dog-treatment", checked: false }],
+  };
+  assert.deepEqual(stockFor(data, 0), { stockOnHand: 4, reorderAt: 2 });
+  data = migrateDogTreatmentStock(data, id);
+  assert.equal(data.dogShoppingList.length, 0);
+  assert.equal(migrateDogTreatmentStock(data, id), data);
+  data = updateDogTreatmentSchedule(data, "dog-2", "Flea & tick", { product: "Other" }, id);
+  assert.equal(stockFor(data, 0).stockOnHand, 4);
+  assert.equal(stockFor(data, 1).stockOnHand, 0);
+  data = updateDogTreatmentSchedule(data, "dog-2", "Flea & tick", { product: "bravecto" }, id);
+  assert.equal(stockFor(data, 1).stockOnHand, 4);
+  data = recordDogTreatment(data, "flea-2", "2026-08-26", id);
+  assert.equal(stockFor(data, 0).stockOnHand, 2);
 });
 
 test("shared products only auto-record within the same treatment category", () => {
@@ -101,6 +135,7 @@ test("shared products only auto-record within the same treatment category", () =
   };
   const result = recordDogTreatment(data, "heart-1", "2026-08-26", id);
   assert.deepEqual(result.dogTreatments.schedules.map((schedule) => schedule.lastGiven || null), ["2026-08-26", null, null]);
+  assert.deepEqual([0, 1, 2].map((index) => stockFor(result, index).stockOnHand), [1, 2, 2]);
   assert.equal(result.dogTreatments.history.length, 1);
 });
 
@@ -118,10 +153,6 @@ test("shared low-stock products use one shopping line with a quantity", () => {
   assert.equal(data.dogShoppingList[0].scheduleIds.length, 2);
 
   data = updateDogTreatmentSchedule(data, "dog-2", "Flea & tick", { stockOnHand: 3 }, id);
-  assert.equal(data.dogShoppingList.length, 1);
-  assert.equal(data.dogShoppingList[0].quantity, 1);
-
-  data = updateDogTreatmentSchedule(data, "dog-1", "Flea & tick", { stockOnHand: 3 }, id);
   assert.equal(data.dogShoppingList.length, 0);
 });
 
