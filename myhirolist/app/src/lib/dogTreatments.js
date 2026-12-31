@@ -71,7 +71,52 @@ function productKey(value) {
   return String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function syncTreatmentShopping(list, schedules, idFactory) {
+function stockKey(schedule) {
+  const product = productKey(schedule.product);
+  return product ? JSON.stringify([schedule.category, product]) : null;
+}
+
+export function matchingTreatmentSchedules(schedules, schedule) {
+  const key = stockKey(schedule);
+  return key ? schedules.filter((item) => stockKey(item) === key) : [];
+}
+
+function scheduleStock(schedule) {
+  return {
+    stockOnHand: Number(schedule.stockOnHand ?? 0),
+    reorderAt: Number(schedule.reorderAt ?? 1),
+  };
+}
+
+export function dogTreatmentStocks(treatments) {
+  const saved = treatments?.stockByTreatment || {};
+  const stocks = { ...saved };
+  for (const schedule of treatments?.schedules || []) {
+    const key = stockKey(schedule);
+    if (!key || saved[key] || schedule.trackStock === false) continue;
+    if (schedule.stockOnHand == null && schedule.reorderAt == null) continue;
+
+    // Older schedules stored each dog's share of the supply.
+    const legacy = scheduleStock(schedule);
+    const total = stocks[key] || { stockOnHand: 0, reorderAt: 0 };
+    stocks[key] = {
+      stockOnHand: total.stockOnHand + legacy.stockOnHand,
+      reorderAt: total.reorderAt + legacy.reorderAt,
+    };
+  }
+  return stocks;
+}
+
+export function dogTreatmentStock(stocks, schedule) {
+  return stocks[stockKey(schedule)] || scheduleStock(schedule);
+}
+
+function withoutScheduleStock(schedule) {
+  const { stockOnHand, reorderAt, ...settings } = schedule;
+  return settings;
+}
+
+function syncTreatmentShopping(list, schedules, stocks, idFactory) {
   const current = list || [];
   const openTreatmentItems = current.filter((item) => item.source === "dog-treatment" && !item.checked);
   const preserved = current.filter((item) => item.source !== "dog-treatment" || item.checked);
@@ -84,10 +129,11 @@ function syncTreatmentShopping(list, schedules, idFactory) {
   const lowByProduct = new Map();
   for (const schedule of schedules || []) {
     const product = schedule?.product?.trim();
+    const stock = dogTreatmentStock(stocks, schedule);
     const low =
       schedule?.trackStock !== false &&
       product &&
-      Number(schedule.stockOnHand || 0) <= Number(schedule.reorderAt || 0);
+      stock.stockOnHand <= stock.reorderAt;
     if (!low) continue;
 
     const key = productKey(product);
@@ -115,21 +161,56 @@ function syncTreatmentShopping(list, schedules, idFactory) {
   return [...generated, ...preserved];
 }
 
+export function migrateDogTreatmentStock(data, idFactory) {
+  const treatments = data.dogTreatments;
+  const schedules = treatments?.schedules || [];
+  const hasLegacyStock = (schedule) =>
+    stockKey(schedule) && (schedule.stockOnHand != null || schedule.reorderAt != null);
+  if (!schedules.some(hasLegacyStock)) return data;
+
+  const stocks = dogTreatmentStocks(treatments);
+  const nextSchedules = schedules.map((schedule) =>
+    hasLegacyStock(schedule) ? withoutScheduleStock(schedule) : schedule
+  );
+  return {
+    ...data,
+    dogTreatments: { ...treatments, schedules: nextSchedules, stockByTreatment: stocks },
+    dogShoppingList: syncTreatmentShopping(data.dogShoppingList, nextSchedules, stocks, idFactory),
+  };
+}
+
 export function updateDogTreatmentSchedule(data, dogId, category, patch, idFactory) {
   const treatments = data.dogTreatments || { schedules: [], history: [] };
   const schedules = treatments.schedules || [];
   const index = schedules.findIndex((schedule) => schedule.dogId === dogId && schedule.category === category);
   const base = index >= 0 ? schedules[index] : defaultSchedule(dogId, category, idFactory);
-  const updated = { ...base, ...patch };
+  const { stockOnHand, reorderAt, ...settings } = patch;
+  const stocks = dogTreatmentStocks(treatments);
+  const oldKey = stockKey(base);
+  const updated = { ...(oldKey ? withoutScheduleStock(base) : base), ...settings };
+  const key = stockKey(updated);
+  const editsStock = stockOnHand != null || reorderAt != null;
+  const draftStock = !oldKey && (base.stockOnHand > 0 || (base.reorderAt ?? 1) !== 1);
+
+  if (editsStock || (key && draftStock && !stocks[key])) {
+    const stock = dogTreatmentStock(stocks, updated);
+    const nextStock = {
+      stockOnHand: stockOnHand ?? stock.stockOnHand,
+      reorderAt: reorderAt ?? stock.reorderAt,
+    };
+    if (key) stocks[key] = nextStock;
+    else Object.assign(updated, nextStock);
+  }
+  const nextSchedule = key ? withoutScheduleStock(updated) : updated;
   const nextSchedules =
     index >= 0
-      ? schedules.map((schedule, scheduleIndex) => (scheduleIndex === index ? updated : schedule))
-      : [...schedules, updated];
+      ? schedules.map((schedule, scheduleIndex) => (scheduleIndex === index ? nextSchedule : schedule))
+      : [...schedules, nextSchedule];
 
   return {
     ...data,
-    dogTreatments: { ...treatments, schedules: nextSchedules },
-    dogShoppingList: syncTreatmentShopping(data.dogShoppingList, nextSchedules, idFactory),
+    dogTreatments: { ...treatments, schedules: nextSchedules, stockByTreatment: stocks },
+    dogShoppingList: syncTreatmentShopping(data.dogShoppingList, nextSchedules, stocks, idFactory),
   };
 }
 
@@ -138,21 +219,25 @@ export function recordDogTreatment(data, scheduleId, givenDate = treatmentDateKe
   const schedule = (treatments.schedules || []).find((item) => item.id === scheduleId);
   if (!schedule?.product?.trim() || !parseDateKey(givenDate)) return data;
 
-  const key = productKey(schedule.product);
-  const matching = treatments.schedules.filter(
-    (item) => item.category === schedule.category && productKey(item.product) === key
+  const key = stockKey(schedule);
+  const history = treatments.history || [];
+  const matching = matchingTreatmentSchedules(treatments.schedules, schedule).filter(
+    (item) => !history.some((entry) =>
+      entry.scheduleId === item.id && entry.givenAt === givenDate && stockKey(entry) === key
+    )
   );
+  if (!matching.length) return data;
+
   const matchingIds = new Set(matching.map((item) => item.id));
+  const stocks = dogTreatmentStocks(treatments);
+  const dosesUsed = matching.filter((item) => item.trackStock !== false).length;
+  if (dosesUsed) {
+    const stock = dogTreatmentStock(stocks, schedule);
+    stocks[key] = { ...stock, stockOnHand: Math.max(0, stock.stockOnHand - dosesUsed) };
+  }
   const nextSchedules = treatments.schedules.map((item) =>
     matchingIds.has(item.id)
-      ? {
-          ...item,
-          lastGiven: givenDate,
-          stockOnHand:
-            item.trackStock === false
-              ? Number(item.stockOnHand || 0)
-              : Math.max(0, Number(item.stockOnHand || 0) - 1),
-        }
+      ? { ...withoutScheduleStock(item), lastGiven: givenDate }
       : item
   );
   const historyEntries = matching.map((item) => ({
@@ -169,8 +254,9 @@ export function recordDogTreatment(data, scheduleId, givenDate = treatmentDateKe
     dogTreatments: {
       ...treatments,
       schedules: nextSchedules,
-      history: [...historyEntries, ...(treatments.history || [])],
+      history: [...historyEntries, ...history],
+      stockByTreatment: stocks,
     },
-    dogShoppingList: syncTreatmentShopping(data.dogShoppingList, nextSchedules, idFactory),
+    dogShoppingList: syncTreatmentShopping(data.dogShoppingList, nextSchedules, stocks, idFactory),
   };
 }
